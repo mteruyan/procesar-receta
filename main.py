@@ -1188,6 +1188,7 @@ def procesar_receta(request):
                 "atencion_humana":        True,
                 "motivo_atencion_humana": analisis["motivo_atencion_humana"],
                 "para_programas":         MENSAJE_PROGRAMAS if tiene_programa else MENSAJE_SIN_PROGRAMAS,
+                "tiene_programa":       bool(tiene_programa),
                 "datos_extraidos": {
                     "paciente":       analisis.get("nombre_paciente"),
                     "dni":            analisis.get("dni_paciente"),
@@ -1223,6 +1224,7 @@ def procesar_receta(request):
             "motivo_atencion_humana": analisis["motivo_atencion_humana"],
             "resumen_receta":         resumen,
             "para_programas":         MENSAJE_PROGRAMAS if tiene_programa else MENSAJE_SIN_PROGRAMAS,
+            "tiene_programa":       bool(tiene_programa),
             "datos_extraidos": {
                 "paciente":       analisis.get("nombre_paciente"),
                 "dni":            analisis.get("dni_paciente"),
@@ -2015,6 +2017,7 @@ def _procesar_receta_multi(celular: str, doi: str, chat_id: str, rutas: list):
             "atencion_humana":        True,
             "motivo_atencion_humana": analisis["motivo_atencion_humana"],
             "para_programas":         MENSAJE_PROGRAMAS if tiene_programa else MENSAJE_SIN_PROGRAMAS,
+            "tiene_programa":       bool(tiene_programa),
             "datos_extraidos": {
                 "paciente":       analisis.get("nombre_paciente"),
                 "dni":            analisis.get("dni_paciente"),
@@ -2049,6 +2052,7 @@ def _procesar_receta_multi(celular: str, doi: str, chat_id: str, rutas: list):
         "motivo_atencion_humana": analisis["motivo_atencion_humana"],
         "resumen_receta":         resumen,
         "para_programas":         MENSAJE_PROGRAMAS if tiene_programa else MENSAJE_SIN_PROGRAMAS,
+        "tiene_programa":       bool(tiene_programa),
         "datos_extraidos": {
             "paciente":       analisis.get("nombre_paciente"),
             "dni":            analisis.get("dni_paciente"),
