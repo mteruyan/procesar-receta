@@ -20,6 +20,8 @@ from google import genai
 from google.genai import types as genai_types
 from google.genai.errors import ClientError, ServerError
 
+import clasificacion
+
 # ──────────────────────────────────────────────────────────────
 # CONFIGURACIÓN — ajusta estos valores según tu proyecto
 # ──────────────────────────────────────────────────────────────
@@ -263,6 +265,7 @@ def verificar_petitorio_detalle(cur, principio_activo: str) -> list:
         """, (componente, componente))
         fila       = cur.fetchone()
         encontrado = bool(fila[0])
+        match_difuso = False
 
         # Fallback: similitud difusa para typos/truncamientos de Gemini
         # (ej. "ESOMEPRAZO" vs "ESOMEPRAZOL")
@@ -277,6 +280,7 @@ def verificar_petitorio_detalle(cur, principio_activo: str) -> list:
             """, (componente,))
             fila       = cur.fetchone()
             encontrado = bool(fila[0]) if fila else False
+            match_difuso = encontrado
 
         con_carta_garantia = bool(fila[1]) if encontrado else False
         con_cuida          = bool(fila[2]) if encontrado else False
@@ -284,7 +288,8 @@ def verificar_petitorio_detalle(cur, principio_activo: str) -> list:
             "componente": componente,
             "en_petitorio": encontrado,
             "requiere_carta_garantia": con_carta_garantia,
-            "requiere_cuida": con_cuida
+            "requiere_cuida": con_cuida,
+            "match_difuso": match_difuso
         })
 
     return detalle
@@ -1108,6 +1113,9 @@ def procesar_receta(request):
         ruta    = data.get("ruta", "").strip()
         doi     = data.get("doi", "").strip()
         chat_id = data.get("chat_id", "").strip()
+        # Campo opcional "clasificar": el webchat lo manda para recibir el bloque "clasificacion"
+        # (motor de reglas Express / Entrega de medicamentos). Sin el, la respuesta es la de siempre.
+        clasificar = data.get("clasificar") is True or str(data.get("clasificar", "")).lower() == "true"
 
         # Campo opcional "rutas": receta en varias imagenes/paginas.
         # Si no viene o trae un solo elemento, el flujo es el de siempre (solo "ruta").
@@ -1122,7 +1130,7 @@ def procesar_receta(request):
             if not celular:
                 return (json.dumps({"error": "El campo 'celular' es obligatorio"}), 400, HEADERS)
             print(f"[INFO] Receta recibida (multi-imagen: {len(rutas)}) — celular={celular} doi={doi} chat_id={chat_id}")
-            return _procesar_receta_multi(celular, doi, chat_id, rutas)
+            return _procesar_receta_multi(celular, doi, chat_id, rutas, clasificar=clasificar)
 
         if not ruta:
             return (json.dumps({"error": "El campo 'ruta' es obligatorio"}), 400, HEADERS)
@@ -1157,6 +1165,7 @@ def procesar_receta(request):
         # los campos que sí sean legibles (cabecera, datos de la clinica,
         # etc.) aunque el detalle de medicamentos requiera revision humana.
         analisis = analizar_con_gemini(texto_extraido)
+        post_procesar_analisis(analisis)
         print(f"[INFO] Estado cobertura: {analisis.get('estado_cobertura')}")
 
         analisis["confianza_ocr"]    = confianza_ocr
@@ -1180,66 +1189,21 @@ def procesar_receta(request):
                 celular, doi, chat_id, archivo_nombre, analisis, confianza_ocr
             )
             print("[INFO] Manuscrito detectado — derivando a atencion humana")
-            return (json.dumps({
-                "status":                 "revision_humana",
-                "receta_id":              receta_id,
-                "confianza_ocr":          confianza_ocr,
-                "tiene_manuscrito":       True,
-                "atencion_humana":        True,
-                "motivo_atencion_humana": analisis["motivo_atencion_humana"],
-                "para_programas":         MENSAJE_PROGRAMAS if tiene_programa else MENSAJE_SIN_PROGRAMAS,
-                "tiene_programa":       bool(tiene_programa),
-                "datos_extraidos": {
-                    "paciente":       analisis.get("nombre_paciente"),
-                    "dni":            analisis.get("dni_paciente"),
-                    "medico":         analisis.get("nombre_medico"),
-                    "cmp":            analisis.get("cmp_medico"),
-                    "fecha_emision":  analisis.get("fecha_emision"),
-                    "aseguradora":    analisis.get("aseguradora"),
-                    "ruc_clinica":    analisis.get("ruc_clinica"),
-                    "nombre_clinica": analisis.get("nombre_clinica"),
-                },
-                "respuesta_paciente": (
-                    #f"⏳ Tu receta #{receta_id} esta siendo revisada por un asesor. "
-                    f"✅ Hemos recibido correctamente tu receta #{receta_id}"
-                    #f"Te contactaremos en los proximos minutos."
-                )
-            }, ensure_ascii=False), 200, HEADERS)
+            respuesta = construir_respuesta_manuscrita(receta_id, analisis, confianza_ocr, tiene_programa)
+            agregar_clasificacion(respuesta, analisis, clasificar=clasificar, doi=doi,
+                                  celular=celular, receta_id=receta_id)
+            return (json.dumps(respuesta, ensure_ascii=False), 200, HEADERS)
 
         receta_id, tiene_programa = guardar_en_base_datos(
             celular, doi, chat_id, archivo_nombre, analisis, confianza_ocr
         )
 
         # ── PASO 7: Construir salida ───────────────────────────
-        resumen            = construir_resumen(analisis)
-        respuesta_paciente = generar_respuesta_paciente(analisis, receta_id)
-
-        return (json.dumps({
-            "status":                 "ok",
-            "receta_id":              receta_id,
-            "confianza_ocr":          confianza_ocr,
-            "tiene_manuscrito":       tiene_manuscrito,
-            "es_pdf":                 es_pdf_flag,
-            "atencion_humana":        analisis["atencion_humana"],
-            "motivo_atencion_humana": analisis["motivo_atencion_humana"],
-            "resumen_receta":         resumen,
-            "para_programas":         MENSAJE_PROGRAMAS if tiene_programa else MENSAJE_SIN_PROGRAMAS,
-            "tiene_programa":       bool(tiene_programa),
-            "datos_extraidos": {
-                "paciente":       analisis.get("nombre_paciente"),
-                "dni":            analisis.get("dni_paciente"),
-                "medico":         analisis.get("nombre_medico"),
-                "cmp":            analisis.get("cmp_medico"),
-                "fecha_emision":  analisis.get("fecha_emision"),
-                "aseguradora":    analisis.get("aseguradora"),
-                "ruc_clinica":    analisis.get("ruc_clinica"),
-                "nombre_clinica": analisis.get("nombre_clinica"),
-                "diagnosticos":   analisis.get("diagnosticos", []),
-                "medicamentos":   analisis.get("medicamentos", [])
-            },
-            "estado_cobertura":   analisis.get("estado_cobertura"),
-            "respuesta_paciente": respuesta_paciente
-        }, ensure_ascii=False), 200, HEADERS)
+        respuesta = construir_respuesta_ok(receta_id, analisis, confianza_ocr, tiene_manuscrito,
+                                           es_pdf_flag, tiene_programa)
+        agregar_clasificacion(respuesta, analisis, clasificar=clasificar, doi=doi,
+                              celular=celular, receta_id=receta_id)
+        return (json.dumps(respuesta, ensure_ascii=False), 200, HEADERS)
 
     except Exception as e:
         print(f"[ERROR] {str(e)}")
@@ -1301,6 +1265,7 @@ def analizar_con_gemini(texto_receta: str, max_reintentos: int = 4, num_imagenes
     cliente_genai = genai.Client(
         vertexai=True, project=PROJECT_ID, location="us"
     )
+    hoy = datetime.now(LIMA_TZ).strftime("%Y-%m-%d")
 
     # Reglas extra solo para recetas en varias imagenes (con 1 imagen el prompt no cambia)
     bloque_multipagina = ""
@@ -1320,6 +1285,8 @@ def analizar_con_gemini(texto_receta: str, max_reintentos: int = 4, num_imagenes
     prompt = f"""Eres un sistema de analisis de recetas medicas para Sanitas Peru.
     Analiza el siguiente texto extraido de una receta medica y responde UNICAMENTE con un JSON valido.
     Sin markdown, sin explicaciones, solo el JSON.
+
+    FECHA DE HOY: {hoy}
 
     TEXTO DE LA RECETA:
     {texto_receta}
@@ -1344,12 +1311,20 @@ def analizar_con_gemini(texto_receta: str, max_reintentos: int = 4, num_imagenes
         "dosis":             "",
         "frecuencia":        "",
         "duracion":          "",
+        "duracion_texto":    "",
+        "duracion_dias":     null,
+        "uso_continuo":      false,
+        "uso_condicional":   false,
+        "dosis_por_toma":    null,
+        "tomas_por_dia":     null,
+        "cantidad_total":    null,
         "cantidad":          "",
         "cobertura":         "cubierto|parcial|no_cubierto|revisar",
         "receta_extendida":  "S|N",
         "alerta":            ""
         }}
     ],
+    "indicacion_extendida": "",
     "estado_cobertura":  "aprobado|revision|rechazado",
     "requiere_revision": false,
     "motivo_revision":   "",
@@ -1359,7 +1334,8 @@ def analizar_con_gemini(texto_receta: str, max_reintentos: int = 4, num_imagenes
     Reglas:
     - Todo texto en MAYUSCULAS.
     - fecha_emision siempre en formato YYYY-MM-DD. Si aparece como "inicio de vigencia", usar ese valor.
-    - Si la receta tiene mas de 30 dias, requiere_revision=true, motivo="RECETA VENCIDA".
+    Nunca devuelvas una fecha_emision posterior a la FECHA DE HOY; si no se lee con certeza, dejala vacia "".
+    - NO evalues si la receta esta vencida: eso lo calcula el sistema con fecha_emision.
     - Si hay medicamentos controlados, requiere_revision=true.
     - Si no se ve firma o sello del medico, requiere_revision=true.
     - cobertura="revisar" si no puedes determinarlo con certeza.
@@ -1397,6 +1373,19 @@ def analizar_con_gemini(texto_receta: str, max_reintentos: int = 4, num_imagenes
     deja el nombre comercial tal cual.
     - cantidad: calcular dosis_diaria x duracion_dias.
     - receta_extendida="S" si el tratamiento supera 30 dias, sino "N".
+    - CRITICO — DURACION DEL TRATAMIENTO (por cada medicamento):
+    duracion_texto: copia EXACTA de lo que la receta dice sobre la duracion ("X 7 DIAS", "POR 1 MES",
+    "USO CONTINUO"), sin completar ni resumir. Si no dice nada, "". El campo "duracion" lleva el mismo valor.
+    duracion_dias: entero, SOLO si la duracion esta escrita. Equivalencias fijas: 1 semana = 7,
+    1 mes = 30, 1 año = 365 (ej. "POR 2 MESES" = 60). Si no esta escrita, null. PROHIBIDO estimar.
+    uso_continuo: true si dice "continuo", "permanente", "indefinido", "cronico", "de por vida" o
+    "hasta nuevo aviso"; en ese caso duracion_dias = null.
+    uso_condicional: true si es "SOS", "PRN", "en caso de dolor/fiebre" o similar.
+    dosis_por_toma: unidades por toma (ej. "1 TABLETA" = 1, "2 PUFF" = 2). null si no se lee.
+    tomas_por_dia: veces al dia (ej. "C/8H" = 3, "C/12H" = 2, "C/24H" o "1 VEZ AL DIA" = 1). null si no se lee.
+    cantidad_total: unidades totales recetadas (ej. "#21", "CANT: 30", "2 CAJAS X 10" = 20). null si no se lee.
+    - indicacion_extendida: copia literal si la receta indica en general un tratamiento prolongado
+    ("TRATAMIENTO POR 3 MESES", "RECETA PARA 90 DIAS", "REPETIR POR 3 MESES"); si no, "".
     - ruc_clinica: el RUC (11 digitos) de la clinica, IPRESS o centro medico que emite la receta.
     Generalmente aparece en el encabezado o pie de pagina del documento, junto a la razon social.
     Si no aparece ningun RUC en el texto, dejar el campo vacio "".
@@ -1432,6 +1421,98 @@ def analizar_con_gemini(texto_receta: str, max_reintentos: int = 4, num_imagenes
             texto_respuesta = texto_respuesta[4:]
 
     return json.loads(texto_respuesta.strip())
+
+# ──────────────────────────────────────────────────────────────
+# PASO 5B: AJUSTES DETERMINISTICOS SOBRE LO QUE DEVOLVIO GEMINI
+# - Guarda lo que marco la IA (requiere_revision_ia) antes de mezclarlo con reglas propias.
+# - Normaliza la duracion de cada medicamento (dias, fuente, uso continuo).
+# - Calcula "RECETA VENCIDA" en Python con la fecha de hoy (antes lo decidia Gemini sin saber la fecha).
+# ──────────────────────────────────────────────────────────────
+DIAS_RECETA_VENCIDA = 30
+
+def post_procesar_analisis(analisis: dict) -> dict:
+    hoy = datetime.now(LIMA_TZ).date()
+    analisis["requiere_revision_ia"] = bool(analisis.get("requiere_revision", False))
+    analisis["motivo_revision_ia"]   = analisis.get("motivo_revision", "") or ""
+    analisis["indicacion_extendida"] = str(analisis.get("indicacion_extendida") or "").strip()
+
+    clasificacion.normalizar_medicamentos(analisis, hoy)
+
+    if clasificacion.receta_vencida(analisis, hoy, DIAS_RECETA_VENCIDA):
+        motivo_previo = (analisis.get("motivo_revision") or "").strip()
+        analisis["requiere_revision"] = True
+        if "RECETA VENCIDA" not in motivo_previo.upper():
+            analisis["motivo_revision"] = (
+                f"{motivo_previo} | RECETA VENCIDA" if motivo_previo else "RECETA VENCIDA"
+            )
+    return analisis
+
+
+def agregar_clasificacion(respuesta: dict, analisis: dict, *, clasificar: bool,
+                          doi: str, celular: str, receta_id, info_multi: dict = None) -> dict:
+    """Agrega el bloque 'clasificacion' (motor de reglas) solo si el llamador lo pidio."""
+    if not clasificar:
+        return respuesta
+    respuesta["clasificacion"] = clasificacion.clasificar(
+        analisis, doi=doi, celular=celular, receta_id=receta_id,
+        info_multi=info_multi, abrir_conexion=get_db_connection,
+    )
+    print(f"[INFO] Clasificacion receta #{receta_id}: "
+          f"{respuesta['clasificacion'].get('canal_sugerido')} -> {respuesta['clasificacion'].get('canal_destino')} "
+          f"({respuesta['clasificacion'].get('modo')}, {respuesta['clasificacion'].get('motivo_principal')})")
+    return respuesta
+
+
+def _datos_extraidos(analisis: dict, con_detalle: bool) -> dict:
+    datos = {
+        "paciente":       analisis.get("nombre_paciente"),
+        "dni":            analisis.get("dni_paciente"),
+        "medico":         analisis.get("nombre_medico"),
+        "cmp":            analisis.get("cmp_medico"),
+        "fecha_emision":  analisis.get("fecha_emision"),
+        "aseguradora":    analisis.get("aseguradora"),
+        "ruc_clinica":    analisis.get("ruc_clinica"),
+        "nombre_clinica": analisis.get("nombre_clinica"),
+    }
+    if con_detalle:
+        datos["diagnosticos"] = analisis.get("diagnosticos", [])
+        datos["medicamentos"] = analisis.get("medicamentos", [])
+    return datos
+
+
+def construir_respuesta_manuscrita(receta_id, analisis: dict, confianza_ocr, tiene_programa) -> dict:
+    return {
+        "status":                 "revision_humana",
+        "receta_id":              receta_id,
+        "confianza_ocr":          confianza_ocr,
+        "tiene_manuscrito":       True,
+        "atencion_humana":        True,
+        "motivo_atencion_humana": analisis["motivo_atencion_humana"],
+        "para_programas":         MENSAJE_PROGRAMAS if tiene_programa else MENSAJE_SIN_PROGRAMAS,
+        "tiene_programa":         bool(tiene_programa),
+        "datos_extraidos":        _datos_extraidos(analisis, con_detalle=False),
+        "respuesta_paciente":     f"✅ Hemos recibido correctamente tu receta #{receta_id}",
+    }
+
+
+def construir_respuesta_ok(receta_id, analisis: dict, confianza_ocr, tiene_manuscrito,
+                           es_pdf_flag, tiene_programa) -> dict:
+    return {
+        "status":                 "ok",
+        "receta_id":              receta_id,
+        "confianza_ocr":          confianza_ocr,
+        "tiene_manuscrito":       tiene_manuscrito,
+        "es_pdf":                 es_pdf_flag,
+        "atencion_humana":        analisis["atencion_humana"],
+        "motivo_atencion_humana": analisis["motivo_atencion_humana"],
+        "resumen_receta":         construir_resumen(analisis),
+        "para_programas":         MENSAJE_PROGRAMAS if tiene_programa else MENSAJE_SIN_PROGRAMAS,
+        "tiene_programa":         bool(tiene_programa),
+        "datos_extraidos":        _datos_extraidos(analisis, con_detalle=True),
+        "estado_cobertura":       analisis.get("estado_cobertura"),
+        "respuesta_paciente":     generar_respuesta_paciente(analisis, receta_id),
+    }
+
 
 # ──────────────────────────────────────────────────────────────
 # PASO 6A: GUARDAR RECETA MANUSCRITA (sin análisis Gemini)
@@ -1472,8 +1553,9 @@ def guardar_receta_manuscrita(
                     dosis, frecuencia, duracion, cantidad,
                     cobertura, receta_extendida, en_petitorio, requiere_carta_garantia,
                     requiere_cuida, alerta,
+                    duracion_texto, duracion_dias, duracion_fuente, uso_continuo,
                     created_at
-                ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
             """, (
                 receta_id, med.get("nombre"), med.get("principio_activo"),
                 med.get("dosis"), med.get("frecuencia"), med.get("duracion"),
@@ -1481,7 +1563,10 @@ def guardar_receta_manuscrita(
                 med.get("receta_extendida", "N"), med.get("en_petitorio", True),
                 med.get("requiere_carta_garantia", False),
                 med.get("requiere_cuida", False),
-                med.get("alerta"), now_lima
+                med.get("alerta"),
+                med.get("duracion_texto") or None, med.get("duracion_dias"),
+                med.get("duracion_fuente"), bool(med.get("uso_continuo", False)),
+                now_lima
             ))
 
         cur.execute("""
@@ -1558,8 +1643,9 @@ def guardar_en_base_datos(
                     dosis, frecuencia, duracion, cantidad,
                     cobertura, receta_extendida, en_petitorio, requiere_carta_garantia,
                     requiere_cuida, alerta,
+                    duracion_texto, duracion_dias, duracion_fuente, uso_continuo,
                     created_at
-                ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
             """, (
                 receta_id, med.get("nombre"), med.get("principio_activo"),
                 med.get("dosis"), med.get("frecuencia"), med.get("duracion"),
@@ -1567,7 +1653,10 @@ def guardar_en_base_datos(
                 med.get("receta_extendida", "N"), med.get("en_petitorio", True),
                 med.get("requiere_carta_garantia", False),
                 med.get("requiere_cuida", False),
-                med.get("alerta"), now_lima
+                med.get("alerta"),
+                med.get("duracion_texto") or None, med.get("duracion_dias"),
+                med.get("duracion_fuente"), bool(med.get("uso_continuo", False)),
+                now_lima
             ))
 
         cur.execute("""
@@ -1761,8 +1850,8 @@ def _insertar_receta(
             aseguradora, ruc_clinica, nombre_clinica,
             archivo_url, estado,
             confianza_ocr, requiere_revision, motivo_revision,
-            fecha_recepcion, created_at
-        ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+            fecha_recepcion, created_at, indicacion_extendida
+        ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
         RETURNING id
     """, (
         celular, doi, chat_id, "whatsapp",
@@ -1776,7 +1865,7 @@ def _insertar_receta(
         analisis.get("nombre_clinica") or None,
         archivo_url, estado,
         confianza_ocr, requiere_revision, motivo_revision,
-        now_lima, now_lima
+        now_lima, now_lima, analisis.get("indicacion_extendida") or None
     ))
     return cur.fetchone()[0]
 
@@ -1922,7 +2011,7 @@ def _detalle_evento_multi(info_multi: dict) -> str:
     return detalle[:1000]
 
 
-def _procesar_receta_multi(celular: str, doi: str, chat_id: str, rutas: list):
+def _procesar_receta_multi(celular: str, doi: str, chat_id: str, rutas: list, clasificar: bool = False):
     total_recibidas = len(rutas)
     errores = []
     if total_recibidas > MAX_ARCHIVOS_RECETA:
@@ -1980,6 +2069,7 @@ def _procesar_receta_multi(celular: str, doi: str, chat_id: str, rutas: list):
     analisis = analizar_con_gemini(texto_extraido, num_imagenes=n_ok)
     print(f"[INFO] Gemini multi en {time.time() - t1:.1f}s | Estado cobertura: {analisis.get('estado_cobertura')}")
     analisis["medicamentos"] = _deduplicar_medicamentos(analisis.get("medicamentos", []))
+    post_procesar_analisis(analisis)
 
     analisis["confianza_ocr"]    = confianza_ocr
     analisis["tiene_manuscrito"] = tiene_manuscrito
@@ -2009,28 +2099,10 @@ def _procesar_receta_multi(celular: str, doi: str, chat_id: str, rutas: list):
             celular, doi, chat_id, archivo_nombre, analisis, confianza_ocr, info_multi=info_multi
         )
         print(f"[INFO] Manuscrito detectado (multi) — derivando a atencion humana | total {time.time() - t0:.1f}s")
-        respuesta = {
-            "status":                 "revision_humana",
-            "receta_id":              receta_id,
-            "confianza_ocr":          confianza_ocr,
-            "tiene_manuscrito":       True,
-            "atencion_humana":        True,
-            "motivo_atencion_humana": analisis["motivo_atencion_humana"],
-            "para_programas":         MENSAJE_PROGRAMAS if tiene_programa else MENSAJE_SIN_PROGRAMAS,
-            "tiene_programa":       bool(tiene_programa),
-            "datos_extraidos": {
-                "paciente":       analisis.get("nombre_paciente"),
-                "dni":            analisis.get("dni_paciente"),
-                "medico":         analisis.get("nombre_medico"),
-                "cmp":            analisis.get("cmp_medico"),
-                "fecha_emision":  analisis.get("fecha_emision"),
-                "aseguradora":    analisis.get("aseguradora"),
-                "ruc_clinica":    analisis.get("ruc_clinica"),
-                "nombre_clinica": analisis.get("nombre_clinica"),
-            },
-            "respuesta_paciente": f"✅ Hemos recibido correctamente tu receta #{receta_id}",
-        }
+        respuesta = construir_respuesta_manuscrita(receta_id, analisis, confianza_ocr, tiene_programa)
         respuesta.update(campos_multi)
+        agregar_clasificacion(respuesta, analisis, clasificar=clasificar, doi=doi, celular=celular,
+                              receta_id=receta_id, info_multi=info_multi)
         return (json.dumps(respuesta, ensure_ascii=False), 200, HEADERS)
 
     receta_id, tiene_programa = guardar_en_base_datos(
@@ -2038,37 +2110,12 @@ def _procesar_receta_multi(celular: str, doi: str, chat_id: str, rutas: list):
     )
 
     # ── PASO 7: misma salida que con una imagen + campos opcionales ──
-    resumen            = construir_resumen(analisis)
-    respuesta_paciente = generar_respuesta_paciente(analisis, receta_id)
     print(f"[INFO] Receta multi #{receta_id} procesada en {time.time() - t0:.1f}s")
-
-    respuesta = {
-        "status":                 "ok",
-        "receta_id":              receta_id,
-        "confianza_ocr":          confianza_ocr,
-        "tiene_manuscrito":       tiene_manuscrito,
-        "es_pdf":                 es_pdf_flag,
-        "atencion_humana":        analisis["atencion_humana"],
-        "motivo_atencion_humana": analisis["motivo_atencion_humana"],
-        "resumen_receta":         resumen,
-        "para_programas":         MENSAJE_PROGRAMAS if tiene_programa else MENSAJE_SIN_PROGRAMAS,
-        "tiene_programa":       bool(tiene_programa),
-        "datos_extraidos": {
-            "paciente":       analisis.get("nombre_paciente"),
-            "dni":            analisis.get("dni_paciente"),
-            "medico":         analisis.get("nombre_medico"),
-            "cmp":            analisis.get("cmp_medico"),
-            "fecha_emision":  analisis.get("fecha_emision"),
-            "aseguradora":    analisis.get("aseguradora"),
-            "ruc_clinica":    analisis.get("ruc_clinica"),
-            "nombre_clinica": analisis.get("nombre_clinica"),
-            "diagnosticos":   analisis.get("diagnosticos", []),
-            "medicamentos":   analisis.get("medicamentos", [])
-        },
-        "estado_cobertura":   analisis.get("estado_cobertura"),
-        "respuesta_paciente": respuesta_paciente,
-    }
+    respuesta = construir_respuesta_ok(receta_id, analisis, confianza_ocr, tiene_manuscrito,
+                                       es_pdf_flag, tiene_programa)
     respuesta.update(campos_multi)
+    agregar_clasificacion(respuesta, analisis, clasificar=clasificar, doi=doi, celular=celular,
+                          receta_id=receta_id, info_multi=info_multi)
     return (json.dumps(respuesta, ensure_ascii=False), 200, HEADERS)
 
 # ──────────────────────────────────────────────────────────────
