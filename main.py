@@ -21,6 +21,7 @@ from google.genai import types as genai_types
 from google.genai.errors import ClientError, ServerError
 
 import clasificacion
+import config_clasificacion
 
 # ──────────────────────────────────────────────────────────────
 # CONFIGURACIÓN — ajusta estos valores según tu proyecto
@@ -446,6 +447,27 @@ def handle_dashboard_recetas(request):
         """, (fecha_inicio, fecha_fin))
         top_clinicas = cur.fetchall()
 
+        # ── Top 15 clinicas por DNIs unicos (pacientes distintos, misma normalizacion de nombre) ─
+        cur.execute("""
+            WITH normalizado AS (
+                SELECT
+                    upper(trim(regexp_replace(
+                        COALESCE(NULLIF(nombre_clinica, ''), 'SIN IDENTIFICAR'),
+                        '\\s+', ' ', 'g'
+                    ))) AS clinica,
+                    NULLIF(upper(trim(dni_paciente)), '') AS dni
+                FROM recetas
+                WHERE created_at >= %s AND created_at < %s
+            )
+            SELECT clinica, COUNT(DISTINCT dni) AS dnis_unicos
+            FROM normalizado
+            WHERE dni IS NOT NULL
+            GROUP BY clinica
+            ORDER BY dnis_unicos DESC, clinica
+            LIMIT 15
+        """, (fecha_inicio, fecha_fin))
+        top_clinicas_dni = cur.fetchall()
+
         # ── Top 15 medicamentos por nombre ──────────────────────
         cur.execute("""
             SELECT rm.nombre_medicamento, COUNT(*) AS total
@@ -688,6 +710,10 @@ def handle_dashboard_recetas(request):
     clinicas_labels = json.dumps([html_lib.escape(c[0]) for c in top_clinicas], ensure_ascii=False)
     clinicas_data    = json.dumps([c[2] for c in top_clinicas])
 
+    # Se inserta dentro de <script>: JSON con "</" escapado para que un nombre no pueda cerrar la etiqueta.
+    clinicas_dni_labels = json.dumps([c[0] for c in top_clinicas_dni], ensure_ascii=False).replace("</", "<\\/")
+    clinicas_dni_data   = json.dumps([c[1] for c in top_clinicas_dni])
+
     medicamentos_labels = json.dumps([html_lib.escape(m[0]) for m in top_medicamentos], ensure_ascii=False)
     medicamentos_data    = json.dumps([m[1] for m in top_medicamentos])
 
@@ -824,7 +850,7 @@ def handle_dashboard_recetas(request):
   td {{ padding: 8px; border-bottom: 1px solid var(--borde); }}
   td.num {{ text-align: right; }}
 
-  #chartClinicas, #chartMedicamentos, #chartPrincipios, #chartDuraciones, #chartNoPetitorio, #chartPacientes {{ max-height: 480px; }}
+  #chartClinicas, #chartClinicasDni, #chartMedicamentos, #chartPrincipios, #chartDuraciones, #chartNoPetitorio, #chartPacientes {{ max-height: 480px; }}
   #chartEvolucion, #chartPetitorio {{ max-height: 340px; }}
 </style>
 </head>
@@ -864,6 +890,11 @@ def handle_dashboard_recetas(request):
     <div class="card">
       <h3>Top 15 clínicas por volumen de recetas</h3>
       <canvas id="chartClinicas"></canvas>
+    </div>
+
+    <div class="card">
+      <h3>Top 15 clínicas por volumen de DNIs únicos</h3>
+      <canvas id="chartClinicasDni"></canvas>
     </div>
 
     <div class="card">
@@ -968,6 +999,19 @@ def handle_dashboard_recetas(request):
       scales: {{
         y: {{ ticks: {{ autoSkip: false, font: {{ size: 10 }} }} }},
         x: {{ ticks: {{ font: {{ size: 10 }} }} }}
+      }}
+    }}
+  }});
+
+  new Chart(document.getElementById('chartClinicasDni'), {{
+    type: 'bar',
+    data: {{ labels: {clinicas_dni_labels}, datasets: [{{ label: 'DNIs únicos', data: {clinicas_dni_data}, backgroundColor: '#16a34a' }}] }},
+    options: {{
+      indexAxis: 'y',
+      plugins: {{ legend: {{ display: false }} }},
+      scales: {{
+        y: {{ ticks: {{ autoSkip: false, font: {{ size: 10 }} }} }},
+        x: {{ ticks: {{ font: {{ size: 10 }}, precision: 0 }} }}
       }}
     }}
   }});
@@ -1096,6 +1140,10 @@ def procesar_receta(request):
     # ── Ruteo — dashboard de estadisticas de recetas ──────────
     if request.path.rstrip("/") == "/dashboard-recetas":
         return handle_dashboard_recetas(request)
+    if request.path.rstrip("/") == "/config-clasificacion":
+        return config_clasificacion.handle_config_clasificacion(
+            request, get_db_connection, validar_key_dashboard
+        )
     if request.path.rstrip("/") == "/reporte-sms-programas":
         return handle_reporte_sms_programas(request)
     if request.path.rstrip("/") == "/enviar-sms-programas":
