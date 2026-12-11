@@ -5,7 +5,10 @@ Ver y cambiar, sin psql ni despliegue, el motor de reglas que clasifica las rece
 (Medicamentos Express vs Entrega de medicamentos):
 - Motor: interruptor general, modo (SOMBRA / ACTIVO) y porcentaje de activación.
 - Reglas: encender/apagar cada una y editar sus parámetros.
-- Resumen de los últimos 7 días (qué habría ido a Express y por qué fallaron las demás).
+- Filtro de fechas (Hoy, Ayer, Esta semana, Este mes, Personalizado) para el resumen y la lista.
+- Resumen del periodo (qué habría ido a Express y por qué fallaron las demás).
+- Últimas recetas clasificadas: solo la ruta del archivo en el bucket (para bajarla con gcloud y
+  comparar una receta Express con una que no lo fue). La página no lee ni sirve el archivo.
 - Historial de cambios.
 
 Protegida con la misma llave que /dashboard-recetas (DASHBOARD_RECETAS_KEY, ?key=...).
@@ -14,8 +17,9 @@ Los cambios se aplican en esta instancia al instante y en las demás en menos de
 
 import html
 import json
+import os
 from datetime import datetime, timezone, timedelta
-from urllib.parse import quote
+from urllib.parse import quote, urlencode
 
 import clasificacion
 
@@ -34,6 +38,12 @@ DESCRIPCIONES = {
     "NO_RECETA_EXTENDIDA": "Todos los medicamentos tienen una duración de N días o menos, sin uso continuo. "
                            "Si la duración no está escrita, se puede inferir de cantidad ÷ (dosis × tomas al día).",
     "DNI_COINCIDE": "El DNI que aparece en la receta es el mismo que el cliente dio en el chat.",
+    "SIN_PSIQUIATRIA": "El médico no es psiquiatra (especialidad, sello o nombre) y ningún diagnóstico empieza con "
+                       "los prefijos CIE-10 de la lista (F = trastornos mentales).",
+    "SIN_ONCOLOGIA": "El médico no es oncólogo (especialidad, sello o nombre) y ningún diagnóstico empieza con "
+                     "los prefijos CIE-10 de la lista (C y D0 = neoplasias).",
+    "SIN_DISFUNCION_ERECTIL": "Ningún diagnóstico es disfunción eréctil (por código CIE-10 o por la descripción).",
+    "CLINICA_PERMITIDA": "La receta no viene de una clínica excluida (por nombre o RUC).",
     "SITEDS_VIGENTE": "Manual: la asesora de Express revisa en Splora que haya atención SITEDS en los últimos N días.",
     "TIPO_PLAN": "Manual: la asesora de Express revisa en Splora que el plan esté en la lista permitida.",
 }
@@ -46,8 +56,21 @@ ETIQUETAS_PARAMETROS = {
     "permitidos": "Planes permitidos (separados por coma)",
     "motivos_ignorados": "Motivos de la IA que se ignoran (separados por coma)",
     "si_receta_sin_dni": "Si la receta no muestra DNI",
+    "palabras_especialidad": "Palabras de la especialidad (separadas por coma)",
+    "palabras_clinica": "Palabras en el nombre del centro (separadas por coma)",
+    "prefijos_cie10": "Prefijos CIE-10 (separados por coma)",
+    "si_no_se_lee": "Si no se lee el dato",
+    "codigos_cie10": "Códigos CIE-10 (separados por coma)",
+    "palabras_diagnostico": "Palabras en el diagnóstico (separadas por coma)",
+    "si_sin_diagnosticos": "Si la receta no muestra diagnósticos",
+    "clinicas": "Clínicas excluidas (separadas por coma)",
+    "rucs": "RUC excluidos (separados por coma)",
 }
-OPCIONES_PARAMETROS = {"si_receta_sin_dni": ["INDETERMINADO", "CUMPLE", "NO_CUMPLE"]}
+OPCIONES_PARAMETROS = {
+    "si_receta_sin_dni": ["INDETERMINADO", "CUMPLE", "NO_CUMPLE"],
+    "si_no_se_lee": ["INDETERMINADO", "CUMPLE", "NO_CUMPLE"],
+    "si_sin_diagnosticos": ["INDETERMINADO", "CUMPLE", "NO_CUMPLE"],
+}
 RANGOS_PARAMETROS = {"umbral_ocr": (0.0, 1.0), "max_dias": (1, 365)}
 
 
@@ -78,8 +101,57 @@ def _fecha(valor) -> str:
         return str(valor)
 
 
-def _redireccion(key: str, mensaje: str, error: bool = False):
-    destino = f"/config-clasificacion?key={quote(key)}&{'error' if error else 'ok'}={quote(mensaje)}"
+RANGOS = (("hoy", "Hoy"), ("ayer", "Ayer"), ("semana", "Esta semana"), ("mes", "Este mes"))
+TIPOS = (("todas", "Todas"), ("express", "Express"), ("no_express", "No express"))
+MAX_DIAS_RANGO = 366
+LIMITE_RECETAS = 100
+
+
+def _parsear_dia(texto):
+    try:
+        return datetime.strptime(str(texto or "").strip()[:10], "%Y-%m-%d").date()
+    except ValueError:
+        return None
+
+
+def filtro_desde(params) -> dict:
+    """Lee rango / fecha_inicio / fecha_fin / tipo (de la URL o del formulario) y devuelve
+    {"rango", "desde", "hasta", "tipo"} con fechas válidas (hasta inclusive). Por defecto: Hoy."""
+    hoy = datetime.now(LIMA_TZ).date()
+    rango = str(params.get("rango") or "hoy").strip().lower()
+    tipo = str(params.get("tipo") or "todas").strip().lower()
+    if tipo not in dict(TIPOS):
+        tipo = "todas"
+    if rango == "ayer":
+        desde = hasta = hoy - timedelta(days=1)
+    elif rango == "semana":
+        desde, hasta = hoy - timedelta(days=hoy.weekday()), hoy      # lunes a hoy
+    elif rango == "mes":
+        desde, hasta = hoy.replace(day=1), hoy
+    elif rango == "personalizado":
+        desde = _parsear_dia(params.get("fecha_inicio")) or hoy
+        hasta = _parsear_dia(params.get("fecha_fin")) or desde
+        if hasta < desde:
+            desde, hasta = hasta, desde
+        if (hasta - desde).days >= MAX_DIAS_RANGO:
+            desde = hasta - timedelta(days=MAX_DIAS_RANGO - 1)
+    else:
+        rango, desde, hasta = "hoy", hoy, hoy
+    return {"rango": rango, "desde": desde, "hasta": hasta, "tipo": tipo}
+
+
+def _qs_filtro(filtro: dict, **cambios) -> str:
+    """Parámetros de URL del filtro (sin la llave), con cambios opcionales (ej. tipo='express')."""
+    f = dict(filtro or {}, **cambios)
+    params = {"rango": f.get("rango", "hoy"), "tipo": f.get("tipo", "todas")}
+    if params["rango"] == "personalizado":
+        params["fecha_inicio"] = str(f.get("desde"))
+        params["fecha_fin"] = str(f.get("hasta"))
+    return urlencode(params)
+
+
+def _redireccion(key: str, mensaje: str, error: bool = False, filtro: dict = None):
+    destino = f"/config-clasificacion?key={quote(key)}&{_qs_filtro(filtro or {})}&{'error' if error else 'ok'}={quote(mensaje)}"
     return ("", 303, {"Location": destino, "Cache-Control": "no-store"})
 
 
@@ -100,43 +172,48 @@ def handle_config_clasificacion(request, abrir_conexion, validar_key):
         return ("<h1>403 - Acceso denegado</h1>", 403, HEADERS_HTML)
     key = request.args.get("key", "")
     if request.method == "POST":
+        filtro = filtro_desde(request.form)
         try:
-            return _procesar_post(request, abrir_conexion, key)
+            return _procesar_post(request, abrir_conexion, key, filtro)
         except Exception as e:  # noqa: BLE001
             print(f"[ERROR] config-clasificacion: {e}")
-            return _redireccion(key, f"No se pudo guardar: {e}", error=True)
+            return _redireccion(key, f"No se pudo guardar: {e}", error=True, filtro=filtro)
     if request.method != "GET":
         return ("Método no permitido", 405, HEADERS_HTML)
+    filtro = filtro_desde(request.args)
     try:
-        datos = _leer_datos(abrir_conexion)
+        datos = _leer_datos(abrir_conexion, filtro)
     except Exception as e:  # noqa: BLE001
         print(f"[ERROR] config-clasificacion: {e}")
         return (f"<h1>Error al leer la configuración</h1><p>{_e(e)}</p>"
                 "<p>¿Se corrió sql/001_clasificacion_recetas.sql y sql/002_config_clasificacion_historial.sql?</p>",
                 500, HEADERS_HTML)
-    return (_render(datos, key, request.args.get("ok", ""), request.args.get("error", "")), 200, HEADERS_HTML)
+    return (_render(datos, key, filtro, request.args.get("ok", ""), request.args.get("error", "")), 200, HEADERS_HTML)
 
 
 # ──────────────────────────────────────────────────────────────
 # Escritura
 # ──────────────────────────────────────────────────────────────
-def _procesar_post(request, abrir_conexion, key):
+def _procesar_post(request, abrir_conexion, key, filtro):
+    def _redireccion_post(mensaje, error=False):
+        return _redireccion(key, mensaje, error=error, filtro=filtro)
+
     form = request.form
     accion = form.get("accion", "")
     usuario = (form.get("usuario") or "").strip()[:60]
     if not usuario:
-        return _redireccion(key, "Escribe tu nombre antes de guardar (queda en el historial).", error=True)
+        return _redireccion_post("Escribe tu nombre antes de guardar (queda en el historial).", error=True)
 
     if accion == "guardar_motor":
         modo = (form.get("modo") or "").strip().upper()
         if modo not in ("SOMBRA", "ACTIVO"):
-            return _redireccion(key, "Modo inválido.", error=True)
+            return _redireccion_post("Modo inválido.", error=True)
         try:
             porcentaje = int(form.get("porcentaje_activacion", "0"))
         except ValueError:
-            return _redireccion(key, "El porcentaje debe ser un número entre 0 y 100.", error=True)
+            return _redireccion_post("El porcentaje debe ser un número entre 0 y 100.", error=True)
         if not 0 <= porcentaje <= 100:
-            return _redireccion(key, "El porcentaje debe estar entre 0 y 100.", error=True)
+            return _redireccion_post("El porcentaje debe estar entre 0 y 100.", error=True)
         valores = {
             "motor_activo": form.get("motor_activo") == "on",
             "modo": modo,
@@ -159,7 +236,7 @@ def _procesar_post(request, abrir_conexion, key):
         finally:
             _cerrar(conn, connector, cur)
         clasificacion._cache["t"] = 0.0
-        return _redireccion(key, f"Motor guardado: {'encendido' if valores['motor_activo'] else 'APAGADO'}, "
+        return _redireccion_post(f"Motor guardado: {'encendido' if valores['motor_activo'] else 'APAGADO'}, "
                                  f"modo {modo}, {porcentaje}%.")
 
     if accion == "guardar_regla":
@@ -171,12 +248,12 @@ def _procesar_post(request, abrir_conexion, key):
             fila = cur.fetchone()
             if fila is None:
                 conn.rollback()
-                return _redireccion(key, f"La regla {codigo} no existe.", error=True)
+                return _redireccion_post(f"La regla {codigo} no existe.", error=True)
             actuales = _json(fila[0], {}) or {}
             nuevos, error = _parametros_desde_form(actuales, form)
             if error:
                 conn.rollback()
-                return _redireccion(key, f"{codigo}: {error}", error=True)
+                return _redireccion_post(f"{codigo}: {error}", error=True)
             activa = form.get("activa") == "on"
             cur.execute("""
                 UPDATE clasificacion_reglas
@@ -190,9 +267,9 @@ def _procesar_post(request, abrir_conexion, key):
         finally:
             _cerrar(conn, connector, cur)
         clasificacion._cache["t"] = 0.0
-        return _redireccion(key, f"Regla {codigo} guardada ({'activa' if activa else 'apagada'}).")
+        return _redireccion_post(f"Regla {codigo} guardada ({'activa' if activa else 'apagada'}).")
 
-    return _redireccion(key, "Acción desconocida.", error=True)
+    return _redireccion_post("Acción desconocida.", error=True)
 
 
 def _parametros_desde_form(actuales: dict, form):
@@ -230,7 +307,7 @@ def _parametros_desde_form(actuales: dict, form):
 # ──────────────────────────────────────────────────────────────
 # Lectura
 # ──────────────────────────────────────────────────────────────
-def _leer_datos(abrir_conexion) -> dict:
+def _leer_datos(abrir_conexion, filtro: dict) -> dict:
     conn, connector = abrir_conexion()
     cur = conn.cursor()
     try:
@@ -246,17 +323,20 @@ def _leer_datos(abrir_conexion) -> dict:
             "parametros": _json(p, {}) or {}, "orden": o, "en": en, "por": por,
         } for c, n, a, v, p, o, en, por in cur.fetchall()]
 
-        # Fechas en hora de Lima sin depender de la zona horaria de la sesión de la base.
-        dia_lima = "date(timezone('America/Lima', timezone(current_setting('TimeZone'), created_at)))"
-        cur.execute(f"""
-            SELECT {dia_lima} AS dia,
+        # Rango por la fecha de la receta (recetas.created_at se guarda en hora de Lima), igual que /dashboard-recetas.
+        desde = datetime.combine(filtro["desde"], datetime.min.time())
+        hasta = datetime.combine(filtro["hasta"] + timedelta(days=1), datetime.min.time())
+        rango = (desde, hasta)
+
+        cur.execute("""
+            SELECT date(r.created_at) AS dia,
                    count(*) AS total,
-                   count(*) FILTER (WHERE canal_sugerido = 'CALL_CENTER') AS express_sugerido,
-                   count(*) FILTER (WHERE canal_destino  = 'CALL_CENTER') AS express_real
-            FROM receta_clasificaciones
-            WHERE created_at >= now() - interval '7 days'
+                   count(*) FILTER (WHERE rc.canal_sugerido = 'CALL_CENTER') AS express_sugerido,
+                   count(*) FILTER (WHERE rc.canal_destino  = 'CALL_CENTER') AS express_real
+            FROM receta_clasificaciones rc JOIN recetas r ON r.id = rc.receta_id
+            WHERE r.created_at >= %s AND r.created_at < %s
             GROUP BY 1 ORDER BY 1 DESC
-        """)
+        """, rango)
         dias = [{"dia": d, "total": t, "sugerido": s, "real": r} for d, t, s, r in cur.fetchall()]
 
         cur.execute("""
@@ -264,12 +344,38 @@ def _leer_datos(abrir_conexion) -> dict:
                    count(*) FILTER (WHERE v->>'estado' = 'NO_CUMPLE')     AS no_cumple,
                    count(*) FILTER (WHERE v->>'estado' = 'INDETERMINADO') AS indeterminado,
                    count(*) FILTER (WHERE v->>'estado' = 'ERROR')         AS error
-            FROM receta_clasificaciones rc, jsonb_array_elements(rc.validaciones) v
-            WHERE rc.created_at >= now() - interval '7 days'
+            FROM receta_clasificaciones rc
+            JOIN recetas r ON r.id = rc.receta_id,
+            jsonb_array_elements(rc.validaciones) v
+            WHERE r.created_at >= %s AND r.created_at < %s
               AND v->>'estado' IN ('NO_CUMPLE', 'INDETERMINADO', 'ERROR')
             GROUP BY 1 ORDER BY count(*) DESC
-        """)
+        """, rango)
         fallas = [{"regla": r, "no_cumple": n, "indeterminado": i, "error": e} for r, n, i, e in cur.fetchall()]
+
+        # Últimas recetas clasificadas: solo la ruta del archivo en el bucket, nunca el archivo.
+        condicion_tipo = {
+            "express": "AND rc.canal_sugerido = 'CALL_CENTER'",
+            "no_express": "AND rc.canal_sugerido <> 'CALL_CENTER'",
+        }.get(filtro["tipo"], "")
+        cur.execute(f"""
+            SELECT r.id, r.created_at, r.archivo_url, r.archivos_urls,
+                   rc.canal_sugerido, rc.canal_destino, rc.modo, rc.validaciones
+            FROM receta_clasificaciones rc JOIN recetas r ON r.id = rc.receta_id
+            WHERE r.created_at >= %s AND r.created_at < %s {condicion_tipo}
+            ORDER BY r.created_at DESC, r.id DESC
+            LIMIT {LIMITE_RECETAS}
+        """, rango)
+        recetas = []
+        for rid, creada, archivo, archivos, sugerido, destino, modo, validaciones in cur.fetchall():
+            lista = _json(archivos, None)
+            if not isinstance(lista, list) or not lista:
+                lista = [archivo] if archivo else []
+            recetas.append({
+                "id": rid, "creada": creada, "archivos": [str(a) for a in lista if a],
+                "express": sugerido == "CALL_CENTER", "destino": destino, "modo": modo,
+                "validaciones": _json(validaciones, []) or [],
+            })
 
         cur.execute("""
             SELECT codigo, activa_antes, activa_despues, parametros_antes, parametros_despues, cambiado_por, cambiado_en
@@ -294,7 +400,8 @@ def _leer_datos(abrir_conexion) -> dict:
         historial = historial[:30]
     finally:
         _cerrar(conn, connector, cur)
-    return {"config": config, "reglas": reglas, "dias": dias, "fallas": fallas, "historial": historial}
+    return {"config": config, "reglas": reglas, "dias": dias, "fallas": fallas, "historial": historial,
+            "recetas": recetas}
 
 
 def _resumen_cambio(activa, parametros) -> str:
@@ -330,7 +437,14 @@ def _campo_parametro(nombre, valor) -> str:
     return f'<label>{etiqueta}<code>{_e(json.dumps(valor, ensure_ascii=False))}</code></label>'
 
 
-def _fila_regla(r, key) -> str:
+def _ocultos_filtro(filtro: dict) -> str:
+    """Campos ocultos para que, tras guardar, la página vuelva con el mismo filtro."""
+    campos = {"rango": filtro["rango"], "tipo": filtro["tipo"],
+              "fecha_inicio": str(filtro["desde"]), "fecha_fin": str(filtro["hasta"])}
+    return "".join(f'<input type="hidden" name="{n}" value="{_e(v)}">' for n, v in campos.items())
+
+
+def _fila_regla(r, key, filtro) -> str:
     manual = r["verificacion"] == "MANUAL"
     sin_codigo = not manual and r["codigo"] not in clasificacion.REGLAS_AUTOMATICAS
     badge = ('<span class="badge manual">Manual · Splora</span>' if manual
@@ -343,6 +457,7 @@ def _fila_regla(r, key) -> str:
     return f"""
     <form method="post" action="/config-clasificacion?key={_e(quote(key))}" class="regla{'' if r['activa'] else ' apagada'}">
       <input type="hidden" name="accion" value="guardar_regla">
+      {_ocultos_filtro(filtro)}
       <input type="hidden" name="codigo" value="{_e(r['codigo'])}">
       <input type="hidden" name="usuario" class="usuario-oculto">
       <div class="regla-cab">
@@ -364,7 +479,102 @@ def _fila_regla(r, key) -> str:
     </form>"""
 
 
-def _render(d, key, ok, error) -> str:
+def _motivo_receta(receta: dict, nombres: dict) -> str:
+    """Primera regla automática que no dio CUMPLE (es la que la mandó a Entrega de medicamentos)."""
+    if receta["express"]:
+        return "Pasó todas las reglas automáticas"
+    for v in receta["validaciones"]:
+        if v.get("estado") in ("NO_CUMPLE", "INDETERMINADO", "ERROR"):
+            nombre = nombres.get(v.get("codigo"), v.get("codigo") or "")
+            detalle = str(v.get("detalle") or "").strip()
+            estado = {"NO_CUMPLE": "no cumple", "INDETERMINADO": "ilegible o dudoso", "ERROR": "error"}[v["estado"]]
+            texto = f"{nombre} ({estado})" + (f": {detalle}" if detalle else "")
+            return texto[:160]
+    return "Sin reglas activas o motor apagado"
+
+
+def _barra_filtro(filtro: dict, key: str) -> str:
+    base = f"/config-clasificacion?key={_e(quote(key))}"
+    botones = "".join(
+        f'<a class="rango{" activo" if filtro["rango"] == codigo else ""}" '
+        f'href="{base}&amp;{_e(_qs_filtro(filtro, rango=codigo))}">{_e(nombre)}</a>'
+        for codigo, nombre in RANGOS
+    )
+    personalizado = filtro["rango"] == "personalizado"
+    return f"""
+    <div class="card filtro">
+      <div class="rangos">
+        <strong>Periodo</strong>
+        {botones}
+        <button type="button" class="rango{' activo' if personalizado else ''}" id="btnPersonalizado">Personalizado</button>
+        <span class="suave periodo-txt">Del {_e(filtro['desde'].strftime('%d/%m/%Y'))} al {_e(filtro['hasta'].strftime('%d/%m/%Y'))}</span>
+      </div>
+      <form method="get" action="/config-clasificacion" class="personalizado{' visible' if personalizado else ''}" id="formPersonalizado">
+        <input type="hidden" name="key" value="{_e(key)}">
+        <input type="hidden" name="rango" value="personalizado">
+        <input type="hidden" name="tipo" value="{_e(filtro['tipo'])}">
+        <label>Desde <input type="date" name="fecha_inicio" value="{_e(filtro['desde'])}" required></label>
+        <label>Hasta <input type="date" name="fecha_fin" value="{_e(filtro['hasta'])}" required></label>
+        <button type="submit">Aplicar</button>
+      </form>
+    </div>"""
+
+
+def _tarjeta_recetas(d, filtro, key, nombres) -> str:
+    bucket = os.environ.get("BUCKET_NAME", "") or "BUCKET"
+    base = f"/config-clasificacion?key={_e(quote(key))}"
+    total = sum(x["total"] for x in d["dias"])
+    sugeridas = sum(x["sugerido"] for x in d["dias"])
+    conteos = {"todas": total, "express": sugeridas, "no_express": total - sugeridas}
+    pestanas = "".join(
+        f'<a class="pestana{" activa" if filtro["tipo"] == codigo else ""}" '
+        f'href="{base}&amp;{_e(_qs_filtro(filtro, tipo=codigo))}">{_e(nombre)} ({conteos[codigo]})</a>'
+        for codigo, nombre in TIPOS
+    )
+    filas = []
+    for rc in d["recetas"]:
+        archivos = []
+        for ruta in rc["archivos"]:
+            uri = f"gs://{bucket}/{ruta}"
+            comando = f"gcloud storage cp {uri} ."
+            archivos.append(
+                f'<div class="archivo"><code>{_e(ruta)}</code>'
+                f'<button type="button" class="copiar" data-copiar="{_e(comando)}" title="Copiar: {_e(comando)}">Copiar comando</button></div>'
+            )
+        insignia = ('<span class="badge express">Express</span>' if rc["express"]
+                    else '<span class="badge noexpress">No express</span>')
+        derivada = "Medicamentos Express" if rc["destino"] == "CALL_CENTER" else "Entrega de medicamentos"
+        if rc["modo"] != "ACTIVO":
+            modo = f' <span class="suave">(modo {_e(str(rc["modo"]).lower())})</span>'
+        elif rc["express"] and rc["destino"] != "CALL_CENTER":
+            modo = ' <span class="suave">(no entró en el porcentaje)</span>'
+        else:
+            modo = ''
+        filas.append(
+            f"<tr><td>{_e(_fecha(rc['creada']))}</td><td>#{_e(rc['id'])}</td><td>{insignia}</td>"
+            f"<td>{_e(_motivo_receta(rc, nombres))}</td><td>{_e(derivada)}{modo}</td>"
+            f"<td>{''.join(archivos) or '<span class=suave>Sin archivo</span>'}</td></tr>"
+        )
+    cuerpo = "".join(filas) or "<tr><td colspan='6' class='suave'>No hay recetas clasificadas en el periodo.</td></tr>"
+    aviso_limite = (f'<p class="suave">Se muestran las {LIMITE_RECETAS} más recientes del periodo.</p>'
+                    if len(d["recetas"]) >= LIMITE_RECETAS else "")
+    return f"""
+  <div class="card">
+    <h2>Últimas recetas clasificadas</h2>
+    <p class="suave">Solo se muestra la ruta del archivo en el bucket <code>{_e(bucket)}</code>: esta página no abre ni descarga recetas.
+      Para bajarla, copia el comando y ejecútalo en tu terminal con tu usuario de Google Cloud.</p>
+    <div class="pestanas">{pestanas}</div>
+    <div class="tabla-scroll">
+    <table>
+      <tr><th>Fecha</th><th>Receta</th><th>Clasificación</th><th>Motivo</th><th>Derivada a</th><th>Archivo en el bucket</th></tr>
+      {cuerpo}
+    </table>
+    </div>
+    {aviso_limite}
+  </div>"""
+
+
+def _render(d, key, filtro, ok, error) -> str:
     cfg = d["config"]
     motor_activo = bool(cfg.get("motor_activo", {}).get("valor", True))
     modo = str(cfg.get("modo", {}).get("valor", "SOMBRA")).upper()
@@ -390,7 +600,7 @@ def _render(d, key, ok, error) -> str:
         f"<tr><td>{_e(x['dia'].strftime('%d/%m') if hasattr(x['dia'], 'strftime') else x['dia'])}</td>"
         f"<td class='num'>{x['total']}</td><td class='num'>{x['sugerido']}</td><td class='num'>{x['real']}</td></tr>"
         for x in d["dias"]
-    ) or "<tr><td colspan='4' class='suave'>Aún no hay recetas clasificadas.</td></tr>"
+    ) or "<tr><td colspan='4' class='suave'>No hay recetas clasificadas en el periodo.</td></tr>"
     nombres = {r["codigo"]: r["nombre"] for r in d["reglas"]}
     filas_fallas = "".join(
         f"<tr><td>{_e(nombres.get(x['regla'], x['regla']))}</td><td class='num'>{x['no_cumple']}</td>"
@@ -404,8 +614,8 @@ def _render(d, key, ok, error) -> str:
         for h in d["historial"]
     ) or "<tr><td colspan='5' class='suave'>Sin cambios registrados.</td></tr>"
 
-    automaticas = "".join(_fila_regla(r, key) for r in d["reglas"] if r["verificacion"] != "MANUAL")
-    manuales = "".join(_fila_regla(r, key) for r in d["reglas"] if r["verificacion"] == "MANUAL")
+    automaticas = "".join(_fila_regla(r, key, filtro) for r in d["reglas"] if r["verificacion"] != "MANUAL")
+    manuales = "".join(_fila_regla(r, key, filtro) for r in d["reglas"] if r["verificacion"] == "MANUAL")
     mensaje = ""
     if ok:
         mensaje = f'<div class="msg ok">✅ {_e(ok)} Las demás instancias lo aplican en menos de 1 minuto.</div>'
@@ -477,6 +687,27 @@ def _render(d, key, ok, error) -> str:
   th {{ text-align: left; padding: 7px 8px; background: var(--gris); color: #475569; font-weight: 600; }}
   td {{ padding: 7px 8px; border-bottom: 1px solid var(--borde); vertical-align: top; }}
   td.num, th.num {{ text-align: right; }}
+  .filtro {{ padding: 14px 18px; }}
+  .rangos {{ display: flex; gap: 8px; align-items: center; flex-wrap: wrap; font-size: 14px; }}
+  .rangos strong {{ margin-right: 4px; }}
+  .rango {{ display: inline-block; padding: 6px 14px; border: 1px solid var(--borde); border-radius: 18px; background: white;
+            color: var(--texto); text-decoration: none; font-size: 13px; font-weight: 500; cursor: pointer; font-family: inherit; }}
+  .rango:hover {{ background: var(--gris); }}
+  .rango.activo {{ background: var(--azul-claro); border-color: var(--azul-claro); color: white; }}
+  .periodo-txt {{ margin-left: auto; }}
+  .personalizado {{ display: none; gap: 12px; align-items: flex-end; margin-top: 12px; }}
+  .personalizado.visible {{ display: flex; flex-wrap: wrap; }}
+  .personalizado input[type=date] {{ padding: 6px 8px; border: 1px solid var(--borde); border-radius: 6px; font-size: 14px; font-family: inherit; }}
+  .pestanas {{ display: flex; gap: 6px; margin: 4px 0 12px; flex-wrap: wrap; }}
+  .pestana {{ padding: 6px 14px; border-radius: 6px; background: var(--gris); color: var(--texto); text-decoration: none; font-size: 13px; }}
+  .pestana.activa {{ background: var(--azul); color: white; }}
+  .tabla-scroll {{ overflow-x: auto; }}
+  .badge.express {{ background: #dcfce7; color: #166534; }}
+  .badge.noexpress {{ background: #f1f5f9; color: #475569; }}
+  .archivo {{ display: flex; gap: 8px; align-items: center; margin-bottom: 4px; }}
+  .archivo code {{ word-break: break-all; }}
+  button.copiar {{ background: white; color: var(--azul-claro); border: 1px solid var(--borde); padding: 3px 9px; font-size: 12px; font-weight: 500; white-space: nowrap; }}
+  button.copiar:hover {{ background: var(--gris); }}
   td.cambio {{ font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 11.5px; word-break: break-word; max-width: 280px; }}
 </style>
 </head>
@@ -485,6 +716,7 @@ def _render(d, key, ok, error) -> str:
   <h1>Reglas de clasificación de recetas</h1>
   <p class="subtitulo">Decide qué recetas van a Medicamentos Express (Call Center) y cuáles a Entrega de medicamentos. Actualizado {_e(ahora)}.</p>
   {mensaje}
+  {_barra_filtro(filtro, key)}
 
   <div class="card">
     <div class="usuario">
@@ -499,6 +731,7 @@ def _render(d, key, ok, error) -> str:
     <div class="estado {estado_cls}">{_e(estado_txt)}</div>
     <form method="post" action="{url}" class="motor" id="formMotor">
       <input type="hidden" name="accion" value="guardar_motor">
+      {_ocultos_filtro(filtro)}
       <input type="hidden" name="usuario" class="usuario-oculto">
       <label class="chk"><input type="checkbox" name="motor_activo"{' checked' if motor_activo else ''}> Motor encendido</label>
       <label>Modo
@@ -532,7 +765,7 @@ def _render(d, key, ok, error) -> str:
 
   <div class="grid">
     <div class="card">
-      <h2>Últimos 7 días</h2>
+      <h2>Resumen del periodo</h2>
       <div class="kpis">
         <div class="kpi"><div class="valor">{total}</div><div class="label">Recetas clasificadas</div></div>
         <div class="kpi"><div class="valor">{sugeridas} <span style="font-size:14px">({pct_sug})</span></div><div class="label">Sencillas para Express</div></div>
@@ -544,7 +777,7 @@ def _render(d, key, ok, error) -> str:
       </table>
     </div>
     <div class="card">
-      <h2>Por qué no fueron sencillas (7 días)</h2>
+      <h2>Por qué no fueron sencillas</h2>
       <table>
         <tr><th>Regla</th><th class="num">No cumple</th><th class="num">Ilegible / dudoso</th><th class="num">Error</th></tr>
         {filas_fallas}
@@ -552,6 +785,8 @@ def _render(d, key, ok, error) -> str:
       <p class="suave">Una receta puede fallar en varias reglas a la vez.</p>
     </div>
   </div>
+
+  {_tarjeta_recetas(d, filtro, key, nombres)}
 
   <div class="card">
     <h2>Historial de cambios</h2>
@@ -587,6 +822,24 @@ def _render(d, key, ok, error) -> str:
           ev.preventDefault();
         }}
       }}
+    }});
+  }});
+  var btnPers = document.getElementById('btnPersonalizado');
+  var formPers = document.getElementById('formPersonalizado');
+  if (btnPers && formPers) {{
+    btnPers.addEventListener('click', function () {{ formPers.classList.toggle('visible'); }});
+  }}
+  document.querySelectorAll('button.copiar').forEach(function (b) {{
+    b.addEventListener('click', function () {{
+      var texto = b.getAttribute('data-copiar');
+      var listo = function () {{ var t = b.textContent; b.textContent = 'Copiado ✓'; setTimeout(function () {{ b.textContent = t; }}, 1500); }};
+      try {{
+        if (navigator.clipboard && navigator.clipboard.writeText) {{
+          navigator.clipboard.writeText(texto).then(listo, function () {{ prompt('Copia el comando:', texto); }});
+          return;
+        }}
+      }} catch (e) {{}}
+      prompt('Copia el comando:', texto);
     }});
   }});
   if (window.history && window.history.replaceState && /[?&](ok|error)=/.test(location.search)) {{

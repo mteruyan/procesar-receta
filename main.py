@@ -1345,6 +1345,7 @@ def analizar_con_gemini(texto_receta: str, max_reintentos: int = 4, num_imagenes
     "dni_paciente":     "",
     "nombre_medico":    "",
     "cmp_medico":       "",
+    "especialidad_medico": "",
     "fecha_emision":    "",
     "aseguradora":      "",
     "ruc_clinica":      "",
@@ -1438,7 +1439,11 @@ def analizar_con_gemini(texto_receta: str, max_reintentos: int = 4, num_imagenes
     Generalmente aparece en el encabezado o pie de pagina del documento, junto a la razon social.
     Si no aparece ningun RUC en el texto, dejar el campo vacio "".
     - nombre_clinica: la razon social o nombre comercial de la clinica/centro medico que emite la receta
-    (normalmente en el encabezado, junto al RUC o el logo). Si no se identifica con certeza, dejar vacio "".{bloque_multipagina}"""
+    (normalmente en el encabezado, junto al RUC o el logo). Si no se identifica con certeza, dejar vacio "".
+    - especialidad_medico: copia literal de la especialidad del medico o del servicio que emite la receta, tal como
+    aparece en el sello, la firma, el membrete o el encabezado (ej. "MEDICO PSIQUIATRA", "ONCOLOGIA CLINICA",
+    "SERVICIO DE PSIQUIATRIA", "MEDICINA INTERNA", "PEDIATRIA"). No la deduzcas del diagnostico ni de los medicamentos:
+    si la receta no la muestra, dejar vacio "". El numero RNE solo no indica la especialidad.{bloque_multipagina}"""
 
     respuesta = None
     for intento in range(max_reintentos):
@@ -1898,8 +1903,8 @@ def _insertar_receta(
             aseguradora, ruc_clinica, nombre_clinica,
             archivo_url, estado,
             confianza_ocr, requiere_revision, motivo_revision,
-            fecha_recepcion, created_at, indicacion_extendida
-        ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+            fecha_recepcion, created_at, indicacion_extendida, especialidad_medico
+        ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
         RETURNING id
     """, (
         celular, doi, chat_id, "whatsapp",
@@ -1913,7 +1918,8 @@ def _insertar_receta(
         analisis.get("nombre_clinica") or None,
         archivo_url, estado,
         confianza_ocr, requiere_revision, motivo_revision,
-        now_lima, now_lima, analisis.get("indicacion_extendida") or None
+        now_lima, now_lima, analisis.get("indicacion_extendida") or None,
+        (str(analisis.get("especialidad_medico") or "").strip()[:200] or None)
     ))
     return cur.fetchone()[0]
 

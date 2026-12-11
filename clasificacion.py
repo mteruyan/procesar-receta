@@ -453,6 +453,92 @@ def _regla_dni_coincide(ctx, p):
     return NO_CUMPLE, "El DNI de la receta no coincide con el del chat", {"dni_receta": dni_receta}
 
 
+# ── Reglas por especialidad, diagnostico y clinica ─────────────
+def _codigo_cie10(codigo) -> str:
+    """'F32.9' -> 'F329'; 'n 52' -> 'N52'. Solo letras y digitos, en mayusculas."""
+    return re.sub(r"[^A-Z0-9]", "", _sin_tildes(codigo))
+
+
+def _diagnosticos(analisis):
+    return [d for d in (analisis.get("diagnosticos") or []) if isinstance(d, dict)
+            and (str(d.get("codigo") or "").strip() or str(d.get("descripcion") or "").strip())]
+
+
+def _lista(p, clave):
+    return [_sin_tildes(x) for x in (p.get(clave) or []) if str(x or "").strip()]
+
+
+def _estado_sin_dato(p, clave="si_no_se_lee"):
+    estado = str(p.get(clave) or INDETERMINADO).upper()
+    return estado if estado in (CUMPLE, NO_CUMPLE, INDETERMINADO) else INDETERMINADO
+
+
+def _regla_especialidad(ctx, p, nombre_area):
+    """Comun a SIN_PSIQUIATRIA y SIN_ONCOLOGIA. NO_CUMPLE si la especialidad del medico (o su nombre/sello)
+    contiene una palabra de la lista, o si algun diagnostico CIE-10 empieza con un prefijo de la lista.
+    Si la receta no muestra la especialidad y ningun diagnostico la delata: estado de 'si_no_se_lee'."""
+    a = ctx["analisis"]
+    especialidad = _sin_tildes(a.get("especialidad_medico"))
+    texto_medico = f"{especialidad} {_sin_tildes(a.get('nombre_medico'))}"
+    palabras = _lista(p, "palabras_especialidad")
+    hallada = next((w for w in palabras if w and w in texto_medico), None)
+    if hallada:
+        return NO_CUMPLE, f"Medico de {nombre_area}: {especialidad or _sin_tildes(a.get('nombre_medico'))}", \
+            {"especialidad": especialidad}
+
+    clinica = _sin_tildes(a.get("nombre_clinica"))
+    palabra_clinica = next((w for w in _lista(p, "palabras_clinica") if w and w in clinica), None)
+    if palabra_clinica:
+        return NO_CUMPLE, f"Centro de {nombre_area}: {clinica}", {"clinica": clinica}
+
+    prefijos = [_codigo_cie10(x) for x in (p.get("prefijos_cie10") or []) if _codigo_cie10(x)]
+    for d in _diagnosticos(a):
+        codigo = _codigo_cie10(d.get("codigo"))
+        if codigo and any(codigo.startswith(px) for px in prefijos):
+            return NO_CUMPLE, f"Diagnostico de {nombre_area}: {d.get('codigo')} {d.get('descripcion') or ''}".strip(), \
+                {"codigo": d.get("codigo")}
+
+    if not especialidad:
+        return _estado_sin_dato(p), "La receta no muestra la especialidad del medico", {}
+    return CUMPLE, f"Especialidad: {especialidad}", {"especialidad": especialidad}
+
+
+def _regla_sin_psiquiatria(ctx, p):
+    return _regla_especialidad(ctx, p, "psiquiatria")
+
+
+def _regla_sin_oncologia(ctx, p):
+    return _regla_especialidad(ctx, p, "oncologia")
+
+
+def _regla_sin_disfuncion_erectil(ctx, p):
+    diagnosticos = _diagnosticos(ctx["analisis"])
+    if not diagnosticos:
+        return _estado_sin_dato(p, "si_sin_diagnosticos"), "La receta no muestra diagnosticos", {}
+    codigos = [_codigo_cie10(x) for x in (p.get("codigos_cie10") or []) if _codigo_cie10(x)]
+    palabras = _lista(p, "palabras_diagnostico")
+    for d in diagnosticos:
+        codigo = _codigo_cie10(d.get("codigo"))
+        descripcion = _sin_tildes(d.get("descripcion"))
+        if (codigo and any(codigo.startswith(c) for c in codigos)) or any(w and w in descripcion for w in palabras):
+            return NO_CUMPLE, f"Diagnostico: {d.get('codigo') or ''} {d.get('descripcion') or ''}".strip(), \
+                {"codigo": d.get("codigo")}
+    return CUMPLE, "", {}
+
+
+def _regla_clinica_permitida(ctx, p):
+    a = ctx["analisis"]
+    clinica = _sin_tildes(a.get("nombre_clinica"))
+    ruc = re.sub(r"\D", "", str(a.get("ruc_clinica") or ""))
+    excluida = next((c for c in _lista(p, "clinicas") if c and c in clinica), None)
+    rucs = [re.sub(r"\D", "", str(x)) for x in (p.get("rucs") or []) if re.sub(r"\D", "", str(x))]
+    if excluida or (ruc and ruc in rucs):
+        return NO_CUMPLE, f"Clinica excluida: {clinica or ruc}", {"clinica": clinica, "ruc": ruc}
+    if not clinica and not ruc:
+        return _estado_sin_dato(p), "No se lee la clinica", {}
+    return CUMPLE, clinica or f"RUC {ruc}", {"clinica": clinica, "ruc": ruc}
+
+
 REGLAS_AUTOMATICAS = {
     "LECTURA_CONFIABLE": _regla_lectura_confiable,
     "REVISION_IA": _regla_revision_ia,
@@ -462,6 +548,10 @@ REGLAS_AUTOMATICAS = {
     "SIN_CUIDA": _regla_sin_cuida,
     "NO_RECETA_EXTENDIDA": _regla_no_extendida,
     "DNI_COINCIDE": _regla_dni_coincide,
+    "SIN_PSIQUIATRIA": _regla_sin_psiquiatria,
+    "SIN_ONCOLOGIA": _regla_sin_oncologia,
+    "SIN_DISFUNCION_ERECTIL": _regla_sin_disfuncion_erectil,
+    "CLINICA_PERMITIDA": _regla_clinica_permitida,
 }
 
 TEXTOS_MANUALES = {
