@@ -35,6 +35,7 @@ DESCRIPCIONES = {
     "PETITORIO": "Todos los principios activos están en el petitorio. Por defecto, una coincidencia aproximada no cuenta como cumple.",
     "SIN_CARTA_GARANTIA": "Ningún medicamento requiere carta de garantía.",
     "SIN_CUIDA": "Ningún medicamento requiere farmacia CUIDA.",
+    "SIN_AUTORIZACION": "Ningún principio activo tiene la condición Con Aut (con_autorizacion en el petitorio).",
     "NO_RECETA_EXTENDIDA": "Todos los medicamentos tienen una duración de N días o menos, sin uso continuo. "
                            "Si la duración no está escrita, se puede inferir de cantidad ÷ (dosis × tomas al día).",
     "DNI_COINCIDE": "El DNI que aparece en la receta es el mismo que el cliente dio en el chat.",

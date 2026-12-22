@@ -22,6 +22,7 @@ from google.genai.errors import ClientError, ServerError
 
 import clasificacion
 import config_clasificacion
+import dashboard_dengue
 
 # ──────────────────────────────────────────────────────────────
 # CONFIGURACIÓN — ajusta estos valores según tu proyecto
@@ -255,7 +256,8 @@ def verificar_petitorio_detalle(cur, principio_activo: str) -> list:
             SELECT
                 bool_or(TRUE)                        AS encontrado,
                 bool_or(requiere_carta_garantia)      AS con_carta_garantia,
-                bool_or(requiere_cuida)               AS con_cuida
+                bool_or(requiere_cuida)               AS con_cuida,
+                bool_or(con_autorizacion)             AS con_autorizacion
             FROM sofi_petitorio
             WHERE unaccent(upper(%s)) ~ (
                     '(^|[^A-Z])' || unaccent(upper(descripcion)) || '($|[^A-Z])'
@@ -275,7 +277,8 @@ def verificar_petitorio_detalle(cur, principio_activo: str) -> list:
                 SELECT
                     bool_or(TRUE) AS encontrado,
                     bool_or(requiere_carta_garantia) AS con_carta_garantia,
-                    bool_or(requiere_cuida) AS con_cuida
+                    bool_or(requiere_cuida) AS con_cuida,
+                    bool_or(con_autorizacion) AS con_autorizacion
                 FROM sofi_petitorio
                 WHERE similarity(unaccent(upper(descripcion)), unaccent(upper(%s))) > 0.6
             """, (componente,))
@@ -285,11 +288,13 @@ def verificar_petitorio_detalle(cur, principio_activo: str) -> list:
 
         con_carta_garantia = bool(fila[1]) if encontrado else False
         con_cuida          = bool(fila[2]) if encontrado else False
+        con_autorizacion   = bool(fila[3]) if encontrado else False
         detalle.append({
             "componente": componente,
             "en_petitorio": encontrado,
             "requiere_carta_garantia": con_carta_garantia,
             "requiere_cuida": con_cuida,
+            "con_autorizacion": con_autorizacion,
             "match_difuso": match_difuso
         })
 
@@ -419,6 +424,14 @@ def handle_dashboard_recetas(request):
         """, (fecha_inicio, fecha_fin))
         con_carta, total_meds = cur.fetchone()
         con_carta   = con_carta or 0
+
+        cur.execute("""
+            SELECT COUNT(*) FILTER (WHERE rm.con_autorizacion)
+            FROM receta_medicamentos rm
+            JOIN recetas r ON r.id = rm.receta_id
+            WHERE r.created_at >= %s AND r.created_at < %s
+        """, (fecha_inicio, fecha_fin))
+        con_aut = cur.fetchone()[0] or 0
         total_meds  = total_meds or 0
         pct_carta   = round((con_carta / total_meds) * 100, 1) if total_meds else 0
 
@@ -671,6 +684,20 @@ def handle_dashboard_recetas(request):
         """, (fecha_inicio, fecha_fin))
         top_carta_garantia = cur.fetchall()
 
+        # ── Top 15 medicamentos con autorizacion (Con Aut) ──────
+        cur.execute("""
+            SELECT rm.nombre_medicamento, COUNT(*) AS total
+            FROM receta_medicamentos rm
+            JOIN recetas r ON r.id = rm.receta_id
+            WHERE r.created_at >= %s AND r.created_at < %s
+            AND rm.con_autorizacion = TRUE
+            AND rm.nombre_medicamento IS NOT NULL AND rm.nombre_medicamento <> ''
+            GROUP BY rm.nombre_medicamento
+            ORDER BY total DESC
+            LIMIT 15
+        """, (fecha_inicio, fecha_fin))
+        top_con_aut = cur.fetchall()
+
         # ── Top 15 diagnosticos del programa KRYSTAL mas frecuentes ─
         cur.execute("""
             SELECT spd.cie_10, spd.descripcion, COUNT(*) AS total
@@ -737,6 +764,10 @@ def handle_dashboard_recetas(request):
 
     carta_garantia_labels = json.dumps([html_lib.escape(m[0]) for m in top_carta_garantia], ensure_ascii=False)
     carta_garantia_data    = json.dumps([m[1] for m in top_carta_garantia])
+
+    con_aut_labels = json.dumps([html_lib.escape(m[0]) for m in top_con_aut], ensure_ascii=False)
+    con_aut_data   = json.dumps([m[1] for m in top_con_aut])
+    pct_aut        = round((con_aut / total_meds) * 100, 1) if total_meds else 0
 
     pacientes_labels = json.dumps(
         [html_lib.escape(f"{p[0]} ({p[1]})") for p in top_pacientes], ensure_ascii=False
@@ -879,6 +910,7 @@ def handle_dashboard_recetas(request):
     <div class="kpi"><div class="valor">{total_meds}</div><div class="label">Total medicamentos recetados</div></div>
     <div class="kpi"><div class="valor">{con_carta}</div><div class="label">Con carta de garantía</div></div>
     <div class="kpi"><div class="valor">{pct_carta}%</div><div class="label">% con carta de garantía</div></div>
+    <div class="kpi"><div class="valor">{con_aut} ({pct_aut}%)</div><div class="label">Con autorización (Con Aut)</div></div>
   </div>
 
   <div class="grid">
@@ -920,6 +952,11 @@ def handle_dashboard_recetas(request):
     <div class="card">
         <h3>Top 15 medicamentos que requieren carta de garantía</h3>
         <canvas id="chartCartaGarantia"></canvas>
+    </div>
+
+    <div class="card">
+        <h3>Top 15 medicamentos con autorización (Con Aut)</h3>
+        <canvas id="chartConAut"></canvas>
     </div>
 
     <div class="card">
@@ -1120,6 +1157,19 @@ def handle_dashboard_recetas(request):
         }}
         }}
     }});
+
+  new Chart(document.getElementById('chartConAut'), {{
+    type: 'bar',
+    data: {{ labels: {con_aut_labels}, datasets: [{{ label: 'Menciones', data: {con_aut_data}, backgroundColor: '#0891b2' }}] }},
+    options: {{
+      indexAxis: 'y',
+      plugins: {{ legend: {{ display: false }} }},
+      scales: {{
+        y: {{ ticks: {{ autoSkip: false, font: {{ size: 10 }} }} }},
+        x: {{ ticks: {{ font: {{ size: 10 }}, precision: 0 }} }}
+      }}
+    }}
+  }});
 </script>
 </body>
 </html>"""
@@ -1140,6 +1190,11 @@ def procesar_receta(request):
     # ── Ruteo — dashboard de estadisticas de recetas ──────────
     if request.path.rstrip("/") == "/dashboard-recetas":
         return handle_dashboard_recetas(request)
+    if request.path.rstrip("/") in ("/dashboard-dengue", "/dashboard-dengue/archivo"):
+        return dashboard_dengue.handle_dashboard_dengue(
+            request, get_db_connection, validar_key_dashboard,
+            leer_de_storage, _detectar_mime_por_contenido
+        )
     if request.path.rstrip("/") == "/config-clasificacion":
         return config_clasificacion.handle_config_clasificacion(
             request, get_db_connection, validar_key_dashboard
@@ -1275,6 +1330,14 @@ def guardar_en_storage(contenido: bytes, nombre_archivo: str, mime_type: str):
     blob    = bucket.blob(nombre_archivo)
     blob.upload_from_string(contenido, content_type=mime_type)
     print(f"[INFO] Guardado en gs://{BUCKET_NAME}/{nombre_archivo}")
+
+
+def leer_de_storage(nombre_archivo: str) -> bytes:
+    """Lee del bucket un archivo de receta (lo usa /dashboard-dengue para ver y descargar)."""
+    prefijo = f"gs://{BUCKET_NAME}/"
+    if nombre_archivo.startswith(prefijo):
+        nombre_archivo = nombre_archivo[len(prefijo):]
+    return storage.Client().bucket(BUCKET_NAME).blob(nombre_archivo).download_as_bytes()
 
 
 # ──────────────────────────────────────────────────────────────
@@ -1605,10 +1668,10 @@ def guardar_receta_manuscrita(
                     receta_id, nombre_medicamento, principio_activo,
                     dosis, frecuencia, duracion, cantidad,
                     cobertura, receta_extendida, en_petitorio, requiere_carta_garantia,
-                    requiere_cuida, alerta,
+                    requiere_cuida, con_autorizacion, alerta,
                     duracion_texto, duracion_dias, duracion_fuente, uso_continuo,
                     created_at
-                ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
             """, (
                 receta_id, med.get("nombre"), med.get("principio_activo"),
                 med.get("dosis"), med.get("frecuencia"), med.get("duracion"),
@@ -1616,6 +1679,7 @@ def guardar_receta_manuscrita(
                 med.get("receta_extendida", "N"), med.get("en_petitorio", True),
                 med.get("requiere_carta_garantia", False),
                 med.get("requiere_cuida", False),
+                bool(med.get("con_autorizacion", False)),
                 med.get("alerta"),
                 med.get("duracion_texto") or None, med.get("duracion_dias"),
                 med.get("duracion_fuente"), bool(med.get("uso_continuo", False)),
@@ -1689,16 +1753,17 @@ def guardar_en_base_datos(
             med["en_petitorio"]             = all(d["en_petitorio"] for d in detalle_petitorio) if detalle_petitorio else False
             med["requiere_carta_garantia"]  = any(d["requiere_carta_garantia"] for d in detalle_petitorio) if detalle_petitorio else False
             med["requiere_cuida"]           = any(d["requiere_cuida"] for d in detalle_petitorio) if detalle_petitorio else False
+            med["con_autorizacion"]         = any(d.get("con_autorizacion") for d in detalle_petitorio) if detalle_petitorio else False
         
             cur.execute("""
                 INSERT INTO receta_medicamentos (
                     receta_id, nombre_medicamento, principio_activo,
                     dosis, frecuencia, duracion, cantidad,
                     cobertura, receta_extendida, en_petitorio, requiere_carta_garantia,
-                    requiere_cuida, alerta,
+                    requiere_cuida, con_autorizacion, alerta,
                     duracion_texto, duracion_dias, duracion_fuente, uso_continuo,
                     created_at
-                ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
             """, (
                 receta_id, med.get("nombre"), med.get("principio_activo"),
                 med.get("dosis"), med.get("frecuencia"), med.get("duracion"),
@@ -1706,6 +1771,7 @@ def guardar_en_base_datos(
                 med.get("receta_extendida", "N"), med.get("en_petitorio", True),
                 med.get("requiere_carta_garantia", False),
                 med.get("requiere_cuida", False),
+                bool(med.get("con_autorizacion", False)),
                 med.get("alerta"),
                 med.get("duracion_texto") or None, med.get("duracion_dias"),
                 med.get("duracion_fuente"), bool(med.get("uso_continuo", False)),
@@ -1739,6 +1805,36 @@ def guardar_en_base_datos(
 
 
 # ──────────────────────────────────────────────────────────────
+# MARCAS DE PETITORIO por principio activo — mismas para el cliente
+# (respuesta_paciente) y para el asesor (resumen_receta)
+# ──────────────────────────────────────────────────────────────
+def _marcas_componente(d: dict) -> list:
+    marcas = []
+    if d.get("requiere_cuida"):
+        marcas.append("📝 CG CUID")
+    elif d.get("en_petitorio") and d.get("requiere_carta_garantia"):
+        marcas.append("📝 Carta de Garantía")
+    if d.get("en_petitorio") and d.get("con_autorizacion"):
+        marcas.append("📝 Con Aut")
+    return marcas
+
+
+def marca_petitorio_medicamento(m: dict) -> str:
+    detalle = m.get("petitorio_detalle") or []
+    if len(detalle) > 1:
+        partes = []
+        for d in detalle:
+            marcas = _marcas_componente(d) or ["✅" if d.get("en_petitorio") else "❌"]
+            partes.append(f"{d['componente']} {' · '.join(marcas)}")
+        return f"({' / '.join(partes)})"
+    if len(detalle) == 1:
+        d = detalle[0]
+        marcas = _marcas_componente(d) or ["Petitorio ✅" if d.get("en_petitorio") else "Petitorio ❌"]
+        return f"({' · '.join(marcas)})"
+    return ""
+
+
+# ──────────────────────────────────────────────────────────────
 # PASO 7A: RESUMEN PARA EL ASESOR
 # ──────────────────────────────────────────────────────────────
 def construir_resumen(analisis: dict) -> dict:
@@ -1758,6 +1854,9 @@ def construir_resumen(analisis: dict) -> dict:
             f"{m.get('dosis', '')} {m.get('frecuencia', '')} "
             f"por {m.get('duracion', 'N/A')}"
         )
+        marca = marca_petitorio_medicamento(m)
+        if marca:
+            linea += f" {marca}"
         if m.get("alerta"):
             linea += f" ⚠️ {m['alerta']}"
         lineas_meds.append(linea)
@@ -1814,33 +1913,7 @@ def generar_respuesta_paciente(analisis: dict, receta_id: int) -> str:
             "revisar":     "🔍"
         }.get(m.get("cobertura", "revisar"), "🔍")
         if nombre:
-            detalle = m.get("petitorio_detalle", [])
-            if len(detalle) > 1:
-                partes = []
-                for d in detalle:
-                    if d.get("requiere_cuida"):
-                        marca = "📝 CG CUID"
-                    elif d["en_petitorio"] and d.get("requiere_carta_garantia"):
-                        marca = "📝 Carta de Garantía"
-                    elif d["en_petitorio"]:
-                        marca = "✅"
-                    else:
-                        marca = "❌"
-                    partes.append(f"{d['componente']} {marca}")
-                marca_petitorio = f"({' / '.join(partes)})"
-            elif len(detalle) == 1:
-                d = detalle[0]
-                if d.get("requiere_cuida"):
-                    marca_petitorio = "(📝 CG CUID)"
-                elif d["en_petitorio"] and d.get("requiere_carta_garantia"):
-                    marca_petitorio = "(📝 Carta de Garantía)"
-                elif d["en_petitorio"]:
-                    marca_petitorio = "(Petitorio ✅)"
-                else:
-                    marca_petitorio = "(Petitorio ❌)"
-            else:
-                marca_petitorio = ""
-
+            marca_petitorio = marca_petitorio_medicamento(m)
             lineas_meds += f"  {emoji} {nombre} {marca_petitorio}\n"
             if dosis or freq:
                 lineas_meds += f"     {dosis} {freq}\n"

@@ -400,6 +400,10 @@ def _regla_sin_cuida(ctx, p):
     return _regla_bandera_petitorio(ctx, "requiere_cuida", "Requiere farmacia CUIDA")
 
 
+def _regla_sin_autorizacion(ctx, p):
+    return _regla_bandera_petitorio(ctx, "con_autorizacion", "Requiere autorizacion (Con Aut)")
+
+
 def _regla_no_extendida(ctx, p):
     a = ctx["analisis"]
     max_dias = _entero(p.get("max_dias")) or 30
@@ -546,6 +550,7 @@ REGLAS_AUTOMATICAS = {
     "PETITORIO": _regla_petitorio,
     "SIN_CARTA_GARANTIA": _regla_sin_carta,
     "SIN_CUIDA": _regla_sin_cuida,
+    "SIN_AUTORIZACION": _regla_sin_autorizacion,
     "NO_RECETA_EXTENDIDA": _regla_no_extendida,
     "DNI_COINCIDE": _regla_dni_coincide,
     "SIN_PSIQUIATRIA": _regla_sin_psiquiatria,
